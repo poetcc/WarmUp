@@ -78,7 +78,7 @@ struct Dashboard: View {
           Label("设置", systemImage: "gearshape")
             .padding(.horizontal, density.points(11)).padding(.vertical, density.points(7))
             .background(card, in: Capsule())
-        }.buttonStyle(.plain).help("显示设置")
+        }.buttonStyle(.plain).help("打开设置")
       }
       .padding(.horizontal, density.points(22))
       .padding(.top, density.points(16))

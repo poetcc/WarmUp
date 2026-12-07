@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 enum Readout: String, CaseIterable, Identifiable {
@@ -49,82 +50,185 @@ struct Instrument: View {
     }.frame(width: size, height: size)
   }
 }
-struct MenuLabel: View {
-  @ObservedObject var model: AppModel
-  @AppStorage("menuMode") var mode = "仅图标"
-  @AppStorage("menuFields") var fields = "CPU,GPU"
-  var body: some View {
-    HStack(spacing: 4) {
-      Image(systemName: model.active ? "flame.fill" : "flame")
-      ForEach(
-        Readout.allCases.filter {
-          mode == $0.rawValue
-            || mode == "自定义" && fields.split(separator: ",").contains(Substring($0.rawValue))
-        }
-      ) { r in
-        Text((r == .power ? "" : r.rawValue + " ") + r.value(model)).monospacedDigit()
-      }
+@MainActor final class StatusMenuController: NSObject, NSWindowDelegate {
+  private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+  private let model: AppModel
+  private let openDashboard: (StudioPage) -> Void
+  private var panel: StatusMenuPanel?
+  private var localClickMonitor: Any?
+  private var globalClickMonitor: Any?
+  private var updates: AnyCancellable?
+  private var symbol: String?
+
+  init(model: AppModel, openDashboard: @escaping (StudioPage) -> Void) {
+    self.model = model
+    self.openDashboard = openDashboard
+    super.init()
+    statusItem.button?.target = self
+    statusItem.button?.action = #selector(toggleMenu(_:))
+    statusItem.button?.imagePosition = .imageLeft
+    statusItem.button?.setAccessibilityLabel("WarmUp")
+    updateLabel()
+    updates = model.objectWillChange.merge(with: NotificationCenter.default
+      .publisher(for: UserDefaults.didChangeNotification).map { _ in () })
+      .receive(on: DispatchQueue.main)
+      .sink { [weak self] in self?.updateLabel() }
+  }
+
+  private func updateLabel() {
+    guard let button = statusItem.button else { return }
+    let nextSymbol = model.active ? "flame.fill" : "flame"
+    if symbol != nextSymbol {
+      symbol = nextSymbol
+      button.image = NSImage(systemSymbolName: nextSymbol, accessibilityDescription: nil)
+      button.image?.isTemplate = true
+    }
+    let mode = UserDefaults.standard.string(forKey: "menuMode") ?? "仅图标"
+    let fields = (UserDefaults.standard.string(forKey: "menuFields") ?? "CPU,GPU").split(separator: ",")
+    let title = Readout.allCases.filter {
+      mode == $0.rawValue || mode == "自定义" && fields.contains(Substring($0.rawValue))
+    }.map { ($0 == .power ? "" : $0.rawValue + " ") + $0.value(model) }.joined(separator: "  ")
+    if button.title != title {
+      button.attributedTitle = NSAttributedString(string: title, attributes: [
+        .font: NSFont.monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
+      ])
+      button.setAccessibilityLabel(title.isEmpty ? "WarmUp" : "WarmUp · " + title)
+    }
+    button.setAccessibilityLabel(title.isEmpty ? "WarmUp" : "WarmUp · " + title)
+  }
+
+  @objc private func toggleMenu(_ sender: NSStatusBarButton) {
+    if let panel {
+      panel.close()
+      return
+    }
+    guard let statusWindow = sender.window,
+          let screen = statusWindow.screen ?? NSScreen.main else { return }
+    let anchor = statusWindow.convertToScreen(sender.convert(sender.bounds, to: nil))
+    let bounds = screen.visibleFrame.insetBy(dx: 8, dy: 8)
+    let top = min(anchor.minY, screen.visibleFrame.maxY) - 12
+    let heightLimit = max(1, top - bounds.minY)
+    let content = StatusMenuHost(rootView: MenuPanel(model: model, panelHeightLimit: heightLimit) {
+      [weak self] page in
+      guard let self else { return }
+      self.panel?.close()
+      self.openDashboard(page)
+    })
+    content.sizingOptions = [.preferredContentSize]
+    let panel = StatusMenuPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
+                                backing: .buffered, defer: false)
+    panel.delegate = self
+    panel.title = "WarmUp 状态菜单"
+    panel.isReleasedWhenClosed = false
+    panel.isOpaque = false
+    panel.backgroundColor = .clear
+    panel.hasShadow = true
+    panel.level = .popUpMenu
+    panel.isMovable = false
+    panel.hidesOnDeactivate = false
+    panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+    panel.contentViewController = content
+    let place = { [weak panel] (size: NSSize) in
+      guard let panel, size.width > 0, size.height > 0 else { return }
+      let width = min(size.width, bounds.width)
+      let height = min(size.height, heightLimit)
+      let x = min(max(anchor.midX - width / 2, bounds.minX), bounds.maxX - width)
+      let frame = NSRect(x: x, y: top - height, width: width, height: height)
+      if panel.frame != frame { panel.setFrame(frame, display: true) }
+    }
+    content.sizeChanged = place
+    place(content.view.fittingSize)
+    self.panel = panel
+    model.menuVisible = true
+    ExternalDiskStore.shared.setVisible(true)
+    panel.makeKeyAndOrderFront(nil)
+    monitorOutsideClicks(anchor: anchor)
+  }
+
+  private func monitorOutsideClicks(anchor: NSRect) {
+    let buttons: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+    localClickMonitor = NSEvent.addLocalMonitorForEvents(matching: buttons) { [weak self] event in
+      self?.closeIfOutside(anchor: anchor)
+      return event
+    }
+    globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: buttons) { [weak self] _ in
+      self?.closeIfOutside(anchor: anchor)
+    }
+  }
+
+  private func closeIfOutside(anchor: NSRect) {
+    guard let panel else { return }
+    let point = NSEvent.mouseLocation
+    if !panel.frame.contains(point), !anchor.contains(point) { panel.close() }
+  }
+
+  func windowWillClose(_ notification: Notification) {
+    if let localClickMonitor { NSEvent.removeMonitor(localClickMonitor) }
+    if let globalClickMonitor { NSEvent.removeMonitor(globalClickMonitor) }
+    localClickMonitor = nil
+    globalClickMonitor = nil
+    panel = nil
+    model.menuVisible = false
+    ExternalDiskStore.shared.setVisible(false)
+  }
+}
+
+private final class StatusMenuPanel: NSPanel {
+  override var canBecomeKey: Bool { true }
+  override var canBecomeMain: Bool { false }
+  override func cancelOperation(_ sender: Any?) { close() }
+}
+
+private final class StatusMenuHost: NSHostingController<MenuPanel> {
+  var sizeChanged: ((NSSize) -> Void)?
+
+  override var preferredContentSize: NSSize {
+    didSet {
+      guard oldValue != preferredContentSize else { return }
+      let size = preferredContentSize
+      DispatchQueue.main.async { [weak self] in self?.sizeChanged?(size) }
     }
   }
 }
+
 struct MenuPanel: View {
   @ObservedObject var model: AppModel
-  @Environment(\.openWindow) var openWindow
-  @AppStorage("menuDefaultPower") var defaultPower = false
-  @State private var power = false
+  @ObservedObject private var storage = ExternalDiskStore.shared
+  var panelHeightLimit: CGFloat = 560
+  var showDashboard: (StudioPage) -> Void = { _ in }
   private let text = Color(white: 0.97)
   private let muted = Color(white: 0.74)
   private let surface = Color(red: 0.16, green: 0.17, blue: 0.19)
+
   var body: some View {
-    let sample = model.sample
-    let energy = sample.energy
-    VStack(alignment: .leading, spacing: 10) {
-      HStack {
-        Button { showDashboard(.warm) } label: {
-          Label("WarmUp", systemImage: "flame.fill").foregroundStyle(ember)
-        }.buttonStyle(.plain).help("打开 WarmUp 主窗口")
-          .accessibilityLabel("打开 WarmUp 主窗口")
-        Spacer()
-        Text(model.phase.rawValue).font(.caption).foregroundStyle(muted)
+    let padding: CGFloat = 15
+    let spacing: CGFloat = 12
+    let controlsHeight: CGFloat = 28
+    let bodyLimit = max(1, panelHeightLimit - 2 * (padding + spacing + controlsHeight))
+    VStack(alignment: .leading, spacing: spacing) {
+      header.frame(height: controlsHeight)
+      ViewThatFits(in: .vertical) {
+        sections.fixedSize(horizontal: false, vertical: true)
+        ScrollView { sections }.frame(height: bodyLimit)
+      }.frame(maxHeight: bodyLimit)
+      footer.frame(height: controlsHeight)
+    }
+    .padding(padding)
+    .frame(width: 396)
+    .fixedSize(horizontal: false, vertical: true)
+    .foregroundStyle(text)
+    .background(charcoal, in: RoundedRectangle(cornerRadius: 14))
+    .tint(ember)
+    .environment(\.colorScheme, .dark)
+  }
+
+  private var sections: some View {
+    VStack(alignment: .leading, spacing: 12) {
+      monitoring
+      powerFlow
+      if !storage.disks.isEmpty || storage.successNotice != nil || storage.notice != nil {
+        externalStorage
       }
-      HStack(spacing: 4) {
-        tab("系统概览", showsPower: false)
-        tab("Power Flow", showsPower: true)
-      }.padding(4).background(surface, in: RoundedRectangle(cornerRadius: 9))
-      VStack(spacing: 9) {
-        if power {
-          VStack(alignment: .leading, spacing: 7) {
-            FlowDiagram(energy: energy, compact: true, battery: sample.batteryPresent)
-            if energy.balanced {
-              Text(energy.shares).font(.caption.monospacedDigit()).foregroundStyle(text)
-            }
-            if let system = energy.system {
-              Text("整机来源 · " + system.source)
-                .font(.caption2).foregroundStyle(muted).fixedSize(horizontal: false, vertical: true)
-            }
-          }.padding(10).frame(maxWidth: .infinity, alignment: .leading)
-            .background(surface, in: RoundedRectangle(cornerRadius: 12))
-        } else {
-          HStack {
-            ForEach([Readout.cpu, .gpu, .ram]) { r in
-              Instrument(item: r, size: 68, model: model).frame(maxWidth: .infinity)
-            }
-          }
-          VStack(spacing: 4) {
-            let temperatures = [
-              sample.temperature.map { _ in "CPU " + model.temperatureText },
-              sample.gpuTemperature.map { _ in "GPU " + model.gpuTemperatureText },
-            ].compactMap { $0 }
-            if !temperatures.isEmpty { Text(temperatures.joined(separator: "   ·   ")) }
-            let fans = model.fanText == "不可用" ? "" : "   ·   风扇 " + model.fanText
-            Text("热状态 " + model.thermalText + fans)
-          }.font(.caption).foregroundStyle(muted)
-        }
-        Text(
-          (model.sample.battery.map { "电量 \($0)%   ·   " } ?? "")
-            + (energy.pack == nil ? (sample.pluggedIn ? "外部供电" : "电池供电") : energy.state)
-        ).font(.caption).foregroundStyle(muted)
-      }.frame(maxWidth: .infinity).frame(minHeight: 198)
       if model.phase == .holding {
         if !model.manualHold {
           Picker("档位", selection: Binding(get: { model.level }, set: model.selectLevel)) {
@@ -133,75 +237,161 @@ struct MenuPanel: View {
         }
         HoldStrengthControl(model: model, compact: true)
       }
-      Text(model.notice == "短时计算产热 · 风扇由系统自动管理" ? "暖机期间可能卡顿" : model.notice).font(.caption2)
-        .foregroundStyle(muted).lineLimit(2)
+      if model.active || model.notice != "短时计算产热 · 风扇由系统自动管理" {
+        Text(model.notice == "短时计算产热 · 风扇由系统自动管理" ? "暖机期间可能卡顿" : model.notice)
+          .font(.caption2).foregroundStyle(muted).lineLimit(2)
+      }
+    }
+  }
+
+  private var header: some View {
+    HStack(spacing: 12) {
+      Button { showDashboard(.warm) } label: {
+        HStack(spacing: 8) {
+          Image(systemName: "flame.fill")
+            .font(.system(size: 14, weight: .semibold)).foregroundStyle(ember)
+            .frame(width: 28, height: 28)
+            .background(ember.opacity(0.13), in: RoundedRectangle(cornerRadius: 8))
+          Text("WarmUp").font(.system(size: 16, weight: .semibold))
+        }
+      }.buttonStyle(.plain).help("打开 WarmUp 主窗口")
+        .accessibilityLabel("打开 WarmUp 主窗口")
+      Spacer()
+      Text(model.phase.rawValue)
+        .font(.caption.weight(.medium))
+        .foregroundStyle(model.active ? ember : muted)
+    }
+  }
+
+  private var monitoring: some View {
+    let sample = model.sample
+    let thermals = [
+      sample.temperature.map { _ in "CPU " + model.temperatureText },
+      sample.gpuTemperature.map { _ in "GPU " + model.gpuTemperatureText },
+      sample.fanRPM.contains(where: { $0 != nil }) ? "风扇 " + model.fanText : nil
+    ].compactMap { $0 }
+    return VStack(spacing: 9) {
+      HStack(spacing: 8) {
+        ForEach([Readout.cpu, .gpu, .ram]) { item in
+          Instrument(item: item, size: 65, model: model).frame(maxWidth: .infinity)
+        }
+      }
+      Divider()
+      HStack(spacing: 7) {
+        Label("热状态 " + model.thermalText, systemImage: "thermometer.medium")
+        Spacer(minLength: 0)
+        if let battery = sample.battery {
+          Label("电量 \(battery)%", systemImage: sample.batteryCharging ? "battery.100percent.bolt" : "battery.75percent")
+            .monospacedDigit()
+        } else if sample.pluggedIn || sample.energy.connected == true {
+          Label("外部供电", systemImage: "powerplug")
+        }
+      }
+      if !thermals.isEmpty {
+        Text(thermals.joined(separator: "  ·  "))
+          .monospacedDigit().lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
+      }
+    }
+    .font(.caption)
+    .foregroundStyle(muted)
+    .padding(11)
+    .background(surface, in: RoundedRectangle(cornerRadius: 12))
+  }
+
+  private var powerFlow: some View {
+    let sample = model.sample
+    let energy = sample.flowEnergy
+    return VStack(alignment: .leading, spacing: 6) {
       HStack {
-        Button(model.active ? "停止 " + model.clockText : "快速暖机") {
-          if model.active { model.stop() } else { model.start() }
-        }.buttonStyle(.borderedProminent)
+        Button { showDashboard(.power) } label: {
+          Label("Power Flow", systemImage: "bolt.horizontal")
+            .font(.callout.weight(.semibold)).foregroundStyle(ember)
+        }.buttonStyle(.plain).help("打开能源详情")
         Spacer()
-        Button("查看详情") { showDashboard(power ? .power : .overview) }
-        Button {
-          model.toggleFloating()
-        } label: {
-          Image(systemName: "rectangle.on.rectangle")
-        }.help("悬浮表")
-        Button {
-          model.stop()
-          NSApp.terminate(nil)
-        } label: {
-          Image(systemName: "power")
-        }.help("退出")
+        if let pack = energy.pack {
+          Text(energy.state).font(.caption).foregroundStyle(pack.value < 0 ? lilac : mint)
+        }
       }
-    }.padding(15).frame(width: 356).foregroundStyle(text).background(charcoal)
-      .background { MenuPanelPosition() }
-      .tint(ember).environment(\.colorScheme, .dark)
-      .onAppear {
-        power = defaultPower
-        model.menuVisible = true
-      }.onDisappear { model.menuVisible = false }
+      FlowDiagram(energy: energy, compact: true, battery: sample.batteryPresent)
+      FlowReadout(energy: energy, compact: true).foregroundStyle(muted)
+    }
+    .padding(11)
+    .background(surface, in: RoundedRectangle(cornerRadius: 12))
   }
 
-  private func showDashboard(_ page: StudioPage) {
-    model.page = page
-    openWindow(id: "dashboard")
-    NSApp.activate(ignoringOtherApps: true)
-  }
-
-  private func tab(_ title: String, showsPower: Bool) -> some View {
-    let selected = power == showsPower
-    return Button { power = showsPower } label: {
-      Text(title).font(.caption.weight(.semibold)).foregroundStyle(selected ? Color.black : text)
-        .padding(.vertical, 6).frame(maxWidth: .infinity)
-        .background(selected ? ember : .clear, in: RoundedRectangle(cornerRadius: 6))
-    }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
-  }
-}
-
-private struct MenuPanelPosition: NSViewRepresentable {
-  func makeNSView(context: Context) -> AnchorView { AnchorView() }
-  func updateNSView(_ nsView: AnchorView, context: Context) {}
-
-  final class AnchorView: NSView {
-    override func viewDidMoveToWindow() {
-      super.viewDidMoveToWindow()
-      NotificationCenter.default.removeObserver(self)
-      guard let window else { return }
-      for name in [NSWindow.didMoveNotification, NSWindow.didResizeNotification, NSWindow.didBecomeKeyNotification] {
-        NotificationCenter.default.addObserver(self, selector: #selector(insetPanel),
-                                               name: name, object: window)
+  private var externalStorage: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      Label("外接存储", systemImage: "externaldrive")
+        .font(.callout.weight(.semibold))
+      if storage.disks.count > 2 {
+        ScrollView { driveRows }.frame(height: 130)
+          .accessibilityLabel("外接物理磁盘")
+      } else {
+        driveRows
       }
-      DispatchQueue.main.async { [weak self] in self?.insetPanel() }
+      if let success = storage.successNotice {
+        Label(success, systemImage: "checkmark.circle.fill")
+          .font(.caption).foregroundStyle(mint).lineLimit(2)
+      }
+      if let notice = storage.notice {
+        Text(notice).font(.caption)
+          .foregroundStyle(muted).lineLimit(2)
+          .help(storage.failure?.localizedDescription ?? notice)
+      }
     }
+    .padding(11)
+    .background(surface, in: RoundedRectangle(cornerRadius: 12))
+  }
 
-    @objc private func insetPanel() {
-      guard let window, let bounds = window.screen?.visibleFrame else { return }
-      let frame = window.frame
-      let top = bounds.maxY - 8
-      guard frame.maxY > top, top - frame.height >= bounds.minY else { return }
-      window.setFrameOrigin(NSPoint(x: frame.minX, y: top - frame.height))
+  private var driveRows: some View {
+    VStack(spacing: 0) {
+      ForEach(storage.disks) { disk in
+        HStack(spacing: 8) {
+          VStack(alignment: .leading, spacing: 3) {
+            Text(disk.model).font(.caption.weight(.semibold)).lineLimit(1)
+            Text(disk.details).font(.caption2.monospacedDigit()).foregroundStyle(muted).lineLimit(1)
+            if !disk.volumes.isEmpty {
+              Text(disk.volumes.joined(separator: " · ")).font(.caption2)
+                .foregroundStyle(muted).lineLimit(1)
+            }
+          }
+          Spacer()
+          if storage.ejecting?.id == disk.id {
+            ProgressView().controlSize(.small).accessibilityLabel("正在推出 " + disk.model)
+          } else {
+            Button { storage.eject(disk) } label: {
+              Label("推出", systemImage: "eject")
+            }
+            .controlSize(.small)
+            .disabled(storage.ejecting != nil || storage.confirmingDisk != nil)
+            .help("推出整块物理盘 " + disk.identifier)
+            .accessibilityLabel("推出 " + disk.model + " " + disk.identifier)
+          }
+        }.padding(.vertical, 6)
+        if disk.id != storage.disks.last?.id { Divider() }
+      }
     }
   }
+
+  private var footer: some View {
+    HStack(spacing: 8) {
+      Button(model.active ? "停止 " + model.clockText : "快速暖机") {
+        if model.active { model.stop() } else { model.start() }
+      }.buttonStyle(.borderedProminent)
+      Spacer()
+      Button("查看详情") { showDashboard(.overview) }
+      Button { model.toggleFloating() } label: {
+        Image(systemName: "rectangle.on.rectangle")
+      }.help("悬浮表")
+      Button {
+        model.stop()
+        NSApp.terminate(nil)
+      } label: {
+        Image(systemName: "power")
+      }.help("退出")
+    }
+  }
+
 }
 @MainActor final class FloatPrefs: ObservableObject {
   static let shared = FloatPrefs()
@@ -239,11 +429,10 @@ struct DisplaySettings: View {
   @Environment(\.dismiss) var dismiss
   @AppStorage("menuMode") var mode = "仅图标"
   @AppStorage("menuFields") var fields = "CPU,GPU"
-  @AppStorage("menuDefaultPower") var power = false
   var body: some View {
     VStack(alignment: .leading, spacing: 16) {
       HStack {
-        Text("显示设置").font(.title2.bold())
+        Text("设置").font(.title2.bold())
         Spacer()
         Button("完成") { dismiss() }.keyboardShortcut(.defaultAction)
       }
@@ -265,7 +454,6 @@ struct DisplaySettings: View {
           }
         }
       }
-      Toggle("菜单栏默认打开 Power Flow", isOn: $power)
       Divider()
       Text("桌面悬浮表").font(.headline)
       HStack {
@@ -298,6 +486,8 @@ struct DisplaySettings: View {
       }
       Slider(value: $prefs.alpha, in: 0.35...1) { Text("不透明度") }
       Button(model.floatingVisible ? "隐藏全部" : "显示悬浮表") { model.toggleFloating() }
+      Divider()
+      SoftwareUpdateSettings()
     }.padding(24).frame(width: 440).preferredColorScheme(.dark).tint(ember)
   }
 }

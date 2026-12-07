@@ -18,11 +18,14 @@ private extension HeatLevel {
 
 struct WarmPage: View {
     @Environment(\.dashboardDensity) private var density
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject var model: AppModel
     @State private var showProtection = false
+    @State private var startupNeedle: Double?
     @AppStorage("warm.memoryGaugeShowsGB") private var memoryShowsGB = false
 
     var body: some View {
+        let initialNeedle: Double? = model.hasStartedGaugeSweep ? nil : 0
         VStack(alignment: .leading, spacing: density.points(12)) {
             console
             Label(model.notice, systemImage: model.phase == .paused ? "shield.fill" : "info.circle")
@@ -33,7 +36,8 @@ struct WarmPage: View {
             HStack(spacing: 10) {
                 ForEach(ResourceMetric.allCases) { metric in
                     ResourceGauge(metric: metric, data: metric.read(from: model), points: points,
-                                  memoryShowsGB: metric == .memory ? $memoryShowsGB : nil) {
+                                  memoryShowsGB: metric == .memory ? $memoryShowsGB : nil,
+                                  startupNeedle: startupNeedle ?? initialNeedle) {
                         model.page = metric == .power ? .power : .monitor
                     }
                 }
@@ -76,7 +80,24 @@ struct WarmPage: View {
                     }
                 }.padding(.top, 8)
             }.font(density.font(.callout)).padding(14).background(card, in: RoundedRectangle(cornerRadius: 15))
-        }.animation(.easeOut(duration: 0.35), value: model.phase)
+        }
+        .animation(.easeOut(duration: 0.35), value: model.phase)
+        .task(id: reduceMotion) { await sweepGaugesOnLaunch() }
+    }
+
+    @MainActor private func sweepGaugesOnLaunch() async {
+        guard !model.hasStartedGaugeSweep else { return }
+        model.hasStartedGaugeSweep = true
+        guard !reduceMotion else { return }
+
+        startupNeedle = 0
+        defer { startupNeedle = nil }
+        do {
+            try await Task.sleep(for: .milliseconds(140))
+            try Task.checkCancellation()
+            startupNeedle = 1
+            try await Task.sleep(for: .seconds(ResourceGauge.startupSweepDuration + 0.12))
+        } catch { return }
     }
 
     private var console: some View {

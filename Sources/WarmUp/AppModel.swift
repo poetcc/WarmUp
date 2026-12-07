@@ -34,6 +34,7 @@ final class AppModel: ObservableObject {
     @Published var memoryPressure = 0
     @Published var floatingVisible = false
     @Published var page = StudioPage.warm
+    var hasStartedGaugeSweep = false
     var history = History()
     let energyUsage = EnergyUsageStore()
     var comparison = EnergyComparison()

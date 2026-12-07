@@ -74,11 +74,13 @@ struct ResourceGaugeReading {
 }
 
 struct ResourceGauge: View {
+    static let startupSweepDuration = 0.72
     let metric: ResourceMetric
     let data: ResourceGaugeReading
     let points: [PointSample]
     var memoryShowsGB: Binding<Bool>? = nil
     var tileSize: CGSize? = nil
+    var startupNeedle: Double? = nil
     var openDetails: (() -> Void)? = nil
     @Environment(\.dashboardDensity) private var density
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -249,12 +251,17 @@ struct ResourceGauge: View {
     private func dial(height: CGFloat, includesReadout: Bool = true) -> some View {
         GeometryReader { geometry in
             let diameter = min(geometry.size.width, geometry.size.height)
+            let sweepPosition = reduceMotion ? nil : startupNeedle
+            let needlePosition = sweepPosition ?? fraction
+            let needleAnimation: Animation = sweepPosition != nil
+                ? .timingCurve(0.35, 0, 0.22, 1, duration: Self.startupSweepDuration)
+                : .easeInOut(duration: 0.65)
             ZStack {
                 face(compact: diameter < 98)
-                if value != nil {
+                if value != nil || sweepPosition != nil {
                     needle
-                        .rotationEffect(.degrees(startAngle + sweep * fraction))
-                        .animation(reduceMotion ? nil : .easeInOut(duration: 0.65), value: fraction)
+                        .rotationEffect(.degrees(startAngle + sweep * needlePosition))
+                        .animation(reduceMotion ? nil : needleAnimation, value: needlePosition)
                 }
                 Circle().fill(.linearGradient(colors: [Color(white: 0.44), Color(white: 0.12)],
                                                startPoint: .top, endPoint: .bottom))

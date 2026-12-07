@@ -24,14 +24,18 @@ struct Energy {
     return abs(a - b - s) <= max(1.5, max(a, s) * 0.12) && !(connected == false && b > 0.25)
   }
   var shares: String {
-    guard balanced, let s = system?.value, let b = pack?.value, s > 0 else { return "占比待确认" }
-    let battery = min(100, Int((100 * max(0, -b) / s).rounded()))
+    guard balanced, let a = adapter?.value, let b = pack?.value else { return "占比待确认" }
+    let discharge = max(0, -b)
+    let supply = a + discharge
+    guard supply > 0 else { return "占比待确认" }
+    let battery = Int((100 * discharge / supply).rounded())
     return "约 适配器 \(100 - battery)%  ·  电池 \(battery)%"
   }
+  var batteryAssisted: Bool { connected == true && (pack?.value ?? 0) < -0.25 }
   var state: String {
     guard let b = pack?.value else { return "电池功率未知" }
     if b > 0.25 { return "正在充电" }
-    if b < -0.25 { return connected == true ? "电池辅助供电" : "电池供电" }
+    if b < -0.25 { return batteryAssisted ? "电池辅助供电" : "电池供电" }
     return "电池待机"
   }
   static func read(_ d: [String: Any], systemSMC: Double, fresh: Bool = true,

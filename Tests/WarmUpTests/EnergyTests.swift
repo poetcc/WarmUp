@@ -25,13 +25,54 @@ final class EnergyTests: XCTestCase {
     let hybrid = sample(ac: true, input: 10, system: 20, pack: -10)
     XCTAssertTrue(hybrid.balanced)
     XCTAssertTrue(hybrid.shares.contains("50%"))
-    XCTAssertEqual(hybrid.edges.count, 2)
+    XCTAssertEqual(hybrid.edges, [
+      FlowEdge(from: .pack, to: .mac, power: 10),
+      FlowEdge(from: .adapter, to: .mac, power: 10),
+    ])
     let unplug = sample(ac: false, input: 40, system: nil, pack: -12)
     XCTAssertEqual(unplug.adapter?.value, 0)
     XCTAssertEqual(unplug.system?.estimated, true)
     XCTAssertEqual(unplug.edges, [FlowEdge(from: .pack, to: .mac, power: 12)])
     let replug = sample(ac: true, input: 20, system: 20, pack: 0)
     XCTAssertEqual(replug.edges, [FlowEdge(from: .adapter, to: .mac, power: 20)])
+  }
+  func testAssistedSupplyKeepsMeasuredInputWhenSamplesDoNotBalance() {
+    let hybrid = sample(ac: true, input: 21, system: 46, pack: -7)
+    XCTAssertTrue(hybrid.batteryAssisted)
+    XCTAssertFalse(hybrid.balanced)
+    XCTAssertEqual(hybrid.edges, [
+      FlowEdge(from: .pack, to: .mac, power: 7),
+      FlowEdge(from: .adapter, to: .mac, power: 21),
+    ])
+    XCTAssertEqual(hybrid.system?.value, 46)
+    XCTAssertEqual(hybrid.shares, "占比待确认")
+    XCTAssertEqual(hybrid.assistedFlowNote, "两路输入与整机读数暂未对齐")
+  }
+
+  func testAssistedSupplyEstimatesMissingInputOnlyFromPositiveResidual() {
+    let estimated = sample(ac: true, input: nil, system: 34, pack: -9)
+    XCTAssertEqual(estimated.assistedAdapterSupply, FlowEdge(from: .adapter, to: .mac, power: 25, estimated: true))
+    XCTAssertNil(estimated.adapter)
+    XCTAssertEqual(estimated.rated, 140)
+    XCTAssertFalse(estimated.balanced)
+
+    for system in [nil, 5, 9, 9.1] {
+      let unknown = sample(ac: true, input: nil, system: system, pack: -9)
+      XCTAssertEqual(unknown.edges, [
+        FlowEdge(from: .pack, to: .mac, power: 9),
+        FlowEdge(from: .adapter, to: .mac, power: nil),
+      ])
+    }
+  }
+
+  func testAssistedSharesFollowSourceFlowsAndRequireKnownSystem() {
+    let close = sample(ac: true, input: 19, system: 28, pack: -6)
+    XCTAssertTrue(close.balanced)
+    XCTAssertEqual(close.shares, "约 适配器 76%  ·  电池 24%")
+    let noSystem = sample(ac: true, input: 19, system: nil, pack: -6)
+    XCTAssertEqual(noSystem.assistedAdapterSupply?.power, 19)
+    XCTAssertEqual(noSystem.assistedFlowNote, "整机功耗暂不可读")
+    XCTAssertEqual(noSystem.shares, "占比待确认")
   }
   func testBadOrMissingReadingsAndDesktop() {
     let mismatched = sample(ac: true, input: 10, system: 35, pack: 20)
@@ -40,13 +81,53 @@ final class EnergyTests: XCTestCase {
     let unknown = sample(ac: true, input: nil, system: nil, pack: nil)
     XCTAssertEqual(unknown.rated, 140)
     XCTAssertNil(unknown.adapter)
-    XCTAssertTrue(unknown.edges.isEmpty)
+    XCTAssertEqual(unknown.edges, [FlowEdge(from: .adapter, to: .mac, power: nil)])
     XCTAssertNil(sample(ac: true, input: 30, system: 20, pack: 10, fresh: false).system)
     let desktop = Energy.read([:], systemSMC: 18)
     XCTAssertNil(desktop.pack)
     XCTAssertEqual(desktop.system?.value, 18)
-    XCTAssertTrue(desktop.edges.isEmpty)
+    XCTAssertEqual(desktop.edges, [FlowEdge(from: .unknownSource, to: .mac, power: nil)])
     XCTAssertNil(sample(ac: true, input: 2000, system: -10, pack: 1000).pack)
+  }
+  func testMacHasIncomingGuideWhenConnectedPowerReadingIsMissing() {
+    let missingBattery = sample(ac: true, input: 45, system: 22, pack: nil)
+    XCTAssertEqual(missingBattery.edges, [FlowEdge(from: .adapter, to: .mac, power: nil)])
+    let unplugged = sample(ac: false, input: nil, system: 12, pack: nil)
+    XCTAssertEqual(unplugged.edges, [FlowEdge(from: .pack, to: .mac, power: nil)])
+
+    var telemetry = SystemSample()
+    telemetry.energy = Energy.read([:], systemSMC: 18)
+    telemetry.powerAdapterConnected = true
+    XCTAssertEqual(telemetry.flowEnergy.edges, [FlowEdge(from: .adapter, to: .mac, power: nil)])
+    XCTAssertNil(telemetry.energy.connected)
+    XCTAssertTrue(Energy().edges.isEmpty)
+  }
+
+  func testChargingWithUnbalancedOrMissingInputKeepsMacConnected() {
+    let mismatched = sample(ac: true, input: 10, system: 35, pack: 20)
+    XCTAssertEqual(mismatched.edges, [
+      FlowEdge(from: .adapter, to: .pack, power: 20),
+      FlowEdge(from: .adapter, to: .mac, power: nil),
+    ])
+    let missing = sample(ac: true, input: nil, system: 18, pack: 20)
+    XCTAssertEqual(missing.edges, [
+      FlowEdge(from: .adapter, to: .pack, power: 20),
+      FlowEdge(from: .adapter, to: .mac, power: 18, estimated: true),
+    ])
+    let unbalanced = sample(ac: true, input: 36, system: 9, pack: 20)
+    XCTAssertEqual(unbalanced.edges.last, FlowEdge(from: .adapter, to: .mac, power: 16, estimated: true))
+    XCTAssertFalse(unbalanced.balanced)
+  }
+
+  func testFlowWidthRespondsToAbsoluteWattsWithoutClippingMacPort() {
+    for compact in [false, true] {
+      let powers = [2.0, 10, 30, 65, 140, 400]
+      let widths = powers.map { FlowBandScale.width(for: $0, compact: compact) }
+      for (lower, upper) in zip(widths, widths.dropFirst()) {
+        XCTAssertLessThan(lower, upper)
+      }
+      XCTAssertLessThan(2 * FlowBandScale.width(for: 400, compact: compact), compact ? 50 : 64)
+    }
   }
   func testDischargeSourcesAndNestedBatteryCapacity() {
     let data: [String: Any] = [

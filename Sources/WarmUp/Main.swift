@@ -3,6 +3,16 @@ import AppKit
 
 @MainActor final class AppDelegate: NSObject, NSApplicationDelegate {
     var openDashboard: (() -> Void)?
+    private var statusMenu: StatusMenuController?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let model = AppModel.shared
+        statusMenu = StatusMenuController(model: model) { [weak self] page in
+            model.page = page
+            self?.openDashboard?()
+        }
+        SoftwareUpdates.shared.start()
+    }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
@@ -50,18 +60,13 @@ struct WarmUpApp: App {
         .defaultSize(width: preferredSize.width, height: preferredSize.height)
         .windowResizability(.contentMinSize)
         .commands {
+            CommandGroup(after: .appInfo) { CheckForUpdatesButton() }
             CommandGroup(replacing: .newItem) {}
             CommandMenu("暖机") {
                 Button("停止计算") { model.stop() }.keyboardShortcut(".", modifiers: .command)
                 Button("显示 / 隐藏悬浮仪表") { model.toggleFloating() }.keyboardShortcut("f", modifiers: [.command, .shift])
             }
         }
-        MenuBarExtra {
-            MenuPanel(model: model)
-        } label: {
-            MenuLabel(model:model)
-                .modifier(DashboardReopenAction(delegate: delegate))
-        }.menuBarExtraStyle(.window)
     }
 }
 @main
